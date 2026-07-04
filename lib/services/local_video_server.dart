@@ -12,6 +12,8 @@ class LocalVideoServer {
   int _filePhysicalLength = 0;
   int _plainTextVirtualLength = 0;
 
+  String? _customPlaylist;
+
   LocalVideoServer(this.file);
 
   /// Starts the HTTP server and returns the local URL to stream the video.
@@ -36,6 +38,86 @@ class LocalVideoServer {
         // Read and decrypt the head into memory for ultra-fast streaming
         final encryptedHead = await randomAccessSource.read(_encryptLength);
         _decryptedHead = await CryptoService.decryptChunk(encryptedHead);
+        
+        // -----------------------------------------------------------------
+        // NEW: Check for SAFT_IDX footer to rebuild perfect M3U8 chunk map
+        // -----------------------------------------------------------------
+        Uint8List? footerBytes;
+        if (_plainTextVirtualLength <= _encryptLength) {
+          if (_decryptedHead != null && _decryptedHead!.length >= 12) {
+            footerBytes = _decryptedHead!.sublist(_decryptedHead!.length - 12);
+          }
+        } else {
+          await randomAccessSource.setPosition(_filePhysicalLength - 12);
+          footerBytes = await randomAccessSource.read(12);
+        }
+        
+        if (footerBytes != null && footerBytes.length == 12) {
+          final magic = ascii.decode(footerBytes.sublist(0, 8), allowInvalid: true);
+          if (magic == 'SAFT_IDX') {
+            final jsonLen = ByteData.view(footerBytes.buffer, footerBytes.offsetInBytes, 12).getUint32(8, Endian.big);
+            
+            Uint8List jsonBytes;
+            if (_plainTextVirtualLength <= _encryptLength) {
+              jsonBytes = _decryptedHead!.sublist(_decryptedHead!.length - 12 - jsonLen, _decryptedHead!.length - 12);
+            } else {
+              await randomAccessSource.setPosition(_filePhysicalLength - 12 - jsonLen);
+              jsonBytes = await randomAccessSource.read(jsonLen);
+            }
+            
+            final jsonStr = utf8.decode(jsonBytes);
+            final decoded = jsonDecode(jsonStr);
+            
+            List<dynamic> chunkMap;
+            int? initLen;
+            if (decoded is List) {
+              chunkMap = decoded;
+            } else if (decoded is Map) {
+              chunkMap = decoded['chunks'] as List;
+              initLen = decoded['initLen'] as int?;
+            } else {
+              chunkMap = [];
+            }
+            
+            StringBuffer sb = StringBuffer();
+            sb.writeln('#EXTM3U');
+            sb.writeln('#EXT-X-VERSION:4');
+            sb.writeln('#EXT-X-PLAYLIST-TYPE:VOD');
+            
+            double maxDur = 0;
+            for (var c in chunkMap) {
+              double d = (c['dur'] as num).toDouble();
+              if (d > maxDur) maxDur = d;
+            }
+            sb.writeln('#EXT-X-TARGETDURATION:${maxDur.ceil()}');
+            sb.writeln('#EXT-X-MEDIA-SEQUENCE:0');
+            
+            if (initLen != null) {
+              sb.writeln('#EXT-X-MAP:URI="video.ts",BYTERANGE="$initLen@0"');
+            }
+            
+            int currentOffset = initLen ?? 0;
+            for (var chunk in chunkMap) {
+              final dur = chunk['dur'];
+              final len = chunk['len'];
+              sb.writeln('#EXTINF:$dur,');
+              sb.writeln('#EXT-X-BYTERANGE:$len@$currentOffset');
+              sb.writeln('video.ts');
+              currentOffset += len as int;
+            }
+            sb.writeln('#EXT-X-ENDLIST');
+            
+            _customPlaylist = sb.toString();
+            _plainTextVirtualLength -= (12 + jsonLen);
+            
+            if (_plainTextVirtualLength <= _encryptLength) {
+              _decryptedHead = _decryptedHead!.sublist(0, _plainTextVirtualLength);
+              _encryptLength = _plainTextVirtualLength;
+            }
+          }
+        }
+        // -----------------------------------------------------------------
+
     } else {
         // Fallback for extremely old fully encrypted files.
         // We throw an exception here because streaming full files requires 
@@ -48,14 +130,55 @@ class LocalVideoServer {
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _server!.listen(_handleRequest);
     
+    // Extract original extension
+    String ext = '.mp4';
+    if (file.path.endsWith('.ts.enc')) {
+      ext = '.ts';
+    } else if (file.path.endsWith('.mp4.enc')) {
+      ext = '.mp4';
+    } else if (file.path.endsWith('.mov.enc')) {
+      ext = '.mov';
+    } else {
+      // Magic byte auto-detection (rescue older files)
+      if (_decryptedHead != null && _decryptedHead!.isNotEmpty && _decryptedHead![0] == 0x47) {
+        ext = '.ts';
+      }
+    }
+    
     debugPrint("LocalVideoServer started on port ${_server!.port}");
-    return 'http://127.0.0.1:${_server!.port}/video.mp4';
+    if (ext == '.ts') {
+      // AVPlayer requires a playlist to play TS files robustly
+      return 'http://127.0.0.1:${_server!.port}/playlist.m3u8';
+    }
+    return 'http://127.0.0.1:${_server!.port}/video$ext';
   }
 
   void _handleRequest(HttpRequest request) async {
     final response = request.response;
+    
+    if (request.uri.path.endsWith('.m3u8')) {
+      response.headers.contentType = ContentType.parse('application/vnd.apple.mpegurl');
+      final playlist = _customPlaylist ?? '''#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:100000
+#EXT-X-MEDIA-SEQUENCE:0
+#EXTINF:100000.0,
+video.ts
+#EXT-X-ENDLIST''';
+      response.write(playlist);
+      await response.close();
+      return;
+    }
+
     response.headers.add('Accept-Ranges', 'bytes');
-    response.headers.contentType = ContentType.parse('video/mp4');
+    
+    if (request.uri.path.endsWith('.ts')) {
+      response.headers.contentType = ContentType.parse('video/mp2t');
+    } else if (request.uri.path.endsWith('.mov')) {
+      response.headers.contentType = ContentType.parse('video/quicktime');
+    } else {
+      response.headers.contentType = ContentType.parse('video/mp4');
+    }
 
     int start = 0;
     int end = _plainTextVirtualLength - 1;

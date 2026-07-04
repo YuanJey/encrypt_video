@@ -26,7 +26,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
     // 2. Pick Destination Folder (0-copy native tunnel)
     final baseName = p.basenameWithoutExtension(videoFile.path);
-    final targetFileName = '$baseName.enc';
+    final ext = p.extension(videoFile.path);
+    final targetFileName = '$baseName$ext.enc';
     final destPath = await StorageService.pickExternalFolderAndCreateFile(targetFileName);
     if (destPath == null) {
       // User cancelled or error
